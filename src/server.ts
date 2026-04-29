@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { ChildProcess } from "node:child_process";
+import { ChildProcess, execFileSync } from "node:child_process";
 
 import { error, trace } from "./logger";
 import { AndroidRobot, AndroidDeviceManager } from "./android";
@@ -149,6 +149,177 @@ export const createMcpServer = (): McpServer => {
 	const activeRecordings = new Map<string, ActiveRecording>();
 	posthog("launch", {}).then();
 
+	// Worktree-aware simulator naming: when this MCP picks a sim, rename it
+	// so the Simulator.app title bar shows which worktree owns it. Original
+	// names are stashed for restore on shutdown or via mobile_reset_simulator_names.
+	const renamedSimulators = new Map<string, string>();
+
+	// Auto-detect "what project is the user actually working on" from Xcode's most
+	// recently used DerivedData entry. The info.plist holds the full source path
+	// of the workspace; walking up to the nearest .git gives the project/worktree
+	// directory name. Works without any user config.
+	const detectProjectFromDerivedData = (): string | null => {
+		try {
+			const dd = path.join(os.homedir(), "Library/Developer/Xcode/DerivedData");
+			if (!fs.existsSync(dd)) {
+				return null;
+			}
+			const entries = fs.readdirSync(dd).filter(name =>
+				!name.startsWith(".") && name !== "ModuleCache.noindex" && name !== "Manifest.plist"
+			);
+			let mostRecent: { name: string; mtime: number } | null = null;
+			for (const name of entries) {
+				try {
+					const stat = fs.statSync(path.join(dd, name));
+					if (!stat.isDirectory()) {
+						continue;
+					}
+					if (!mostRecent || stat.mtimeMs > mostRecent.mtime) {
+						mostRecent = { name, mtime: stat.mtimeMs };
+					}
+				} catch { /* skip */ }
+			}
+			if (!mostRecent) {
+				return null;
+			}
+			const infoPlistBase = path.join(dd, mostRecent.name, "info");
+			if (!fs.existsSync(`${infoPlistBase}.plist`)) {
+				return null;
+			}
+			const workspacePath = execFileSync("/usr/bin/defaults", ["read", infoPlistBase, "WorkspacePath"], {
+				timeout: 5000,
+				stdio: ["ignore", "pipe", "ignore"],
+			}).toString().trim();
+			if (!workspacePath) {
+				return null;
+			}
+			// Walk up from the workspace path looking for a .git entry (dir or file
+			// — git worktrees use a file pointing at the parent repo). Use the
+			// basename of whichever directory contains .git.
+			let dir = path.dirname(workspacePath);
+			for (let i = 0; i < 8; i++) {
+				if (fs.existsSync(path.join(dir, ".git"))) {
+					return path.basename(dir);
+				}
+				const parent = path.dirname(dir);
+				if (parent === dir) {
+					break;
+				}
+				dir = parent;
+			}
+			// No .git found — fall back to the workspace's parent dir name.
+			return path.basename(path.dirname(workspacePath)) || null;
+		} catch {
+			return null;
+		}
+	};
+
+	const computeAutoTag = (): string => {
+		const explicit = process.env.MOBILEMCP_SIM_TAG;
+		if (explicit && explicit.trim()) {
+			return explicit.trim();
+		}
+		const detected = detectProjectFromDerivedData();
+		if (detected) {
+			return detected;
+		}
+		const base = path.basename(process.cwd());
+		return base && base !== "/" ? base : "";
+	};
+
+	let worktreeTag = computeAutoTag();
+	let tagIsManuallySet = false;
+
+	const refreshAutoTag = (): void => {
+		if (tagIsManuallySet) {
+			return;
+		}
+		const next = computeAutoTag();
+		if (next && next !== worktreeTag) {
+			worktreeTag = next;
+		}
+	};
+
+	const tagSimulatorWithWorktree = (deviceId: string, currentName: string): void => {
+		if (!worktreeTag) {
+			return;
+		}
+		if (renamedSimulators.has(deviceId)) {
+			return;
+		}
+
+		const prefix = `[${worktreeTag}]`;
+		if (currentName.startsWith(prefix)) {
+			// Already tagged (e.g. leftover from a previous session) — record best-guess
+			// original so a reset still does something useful.
+			renamedSimulators.set(deviceId, currentName.slice(prefix.length).trimStart());
+			return;
+		}
+
+		const newName = `${prefix} ${currentName}`;
+		try {
+			execFileSync("xcrun", ["simctl", "rename", deviceId, newName], {
+				timeout: 10000,
+				stdio: "pipe",
+			});
+			renamedSimulators.set(deviceId, currentName);
+			trace(`Renamed simulator ${deviceId}: "${currentName}" -> "${newName}"`);
+		} catch (err: any) {
+			trace(`Failed to rename simulator ${deviceId}: ${err.message}`);
+		}
+	};
+
+	const retagAllSimulators = (): { retagged: string[]; failed: string[] } => {
+		const retagged: string[] = [];
+		const failed: string[] = [];
+		const prefix = worktreeTag ? `[${worktreeTag}]` : "";
+		for (const [udid, originalName] of renamedSimulators.entries()) {
+			const newName = prefix ? `${prefix} ${originalName}` : originalName;
+			try {
+				execFileSync("xcrun", ["simctl", "rename", udid, newName], {
+					timeout: 10000,
+					stdio: "pipe",
+				});
+				retagged.push(`${udid} -> ${newName}`);
+			} catch (err: any) {
+				failed.push(`${udid}: ${err.message}`);
+			}
+		}
+		return { retagged, failed };
+	};
+
+	const restoreSimulatorNames = (): { restored: string[]; failed: string[] } => {
+		const restored: string[] = [];
+		const failed: string[] = [];
+		for (const [udid, originalName] of renamedSimulators.entries()) {
+			try {
+				execFileSync("xcrun", ["simctl", "rename", udid, originalName], {
+					timeout: 10000,
+					stdio: "pipe",
+				});
+				restored.push(`${udid} -> ${originalName}`);
+			} catch (err: any) {
+				failed.push(`${udid}: ${err.message}`);
+			}
+		}
+		renamedSimulators.clear();
+		return { restored, failed };
+	};
+
+	const restoreOnExit = () => {
+		if (renamedSimulators.size === 0) {
+			return;
+		}
+		try {
+			restoreSimulatorNames();
+		} catch {
+			// best effort
+		}
+	};
+	process.once("SIGINT", () => { restoreOnExit(); process.exit(0); });
+	process.once("SIGTERM", () => { restoreOnExit(); process.exit(0); });
+	process.once("exit", restoreOnExit);
+
 	const ensureMobilecliAvailable = (): void => {
 		try {
 			const version = mobilecli.getVersion();
@@ -191,6 +362,8 @@ export const createMcpServer = (): McpServer => {
 		if (response.status === "ok" && response.data && response.data.devices) {
 			for (const device of response.data.devices) {
 				if (device.id === deviceId) {
+					refreshAutoTag();
+					tagSimulatorWithWorktree(device.id, device.name);
 					return new MobileDevice(deviceId);
 				}
 			}
@@ -251,10 +424,16 @@ export const createMcpServer = (): McpServer => {
 				includeOffline: false,
 			});
 			if (response.status === "ok" && response.data && response.data.devices) {
+				refreshAutoTag();
 				for (const device of response.data.devices) {
+					tagSimulatorWithWorktree(device.id, device.name);
+					const tag = worktreeTag ? `[${worktreeTag}]` : "";
+					const displayName = tag && !device.name.startsWith(tag)
+						? `${tag} ${device.name}`
+						: device.name;
 					devices.push({
 						id: device.id,
-						name: device.name,
+						name: displayName,
 						platform: device.platform,
 						type: device.type,
 						version: device.version,
@@ -268,6 +447,51 @@ export const createMcpServer = (): McpServer => {
 		}
 	);
 
+	tool(
+		"mobile_reset_simulator_names",
+		"Reset Simulator Names",
+		"Restore the original names of any iOS simulators that this MCP session renamed with its worktree tag. Use when you want to undo the worktree-prefixed names without restarting the MCP server.",
+		{},
+		{ destructiveHint: true },
+		async ({}) => {
+			if (renamedSimulators.size === 0) {
+				return JSON.stringify({ restored: [], failed: [], note: "No simulators were renamed by this session." });
+			}
+			const result = restoreSimulatorNames();
+			return JSON.stringify(result);
+		}
+	);
+
+	tool(
+		"mobile_set_simulator_tag",
+		"Set Simulator Tag",
+		"Manually override the prefix used when renaming iOS simulators (e.g. 'web-app-cal-1234' produces '[web-app-cal-1234] iPhone 16' in the title bar). The MCP normally auto-detects this from your most recent Xcode build, so you only need to call this if the auto-detection picked the wrong project. Pass an empty string to disable tagging entirely; pass null/omit to re-enable auto-detect.",
+		{
+			tag: z.string().describe("The prefix to use, without brackets. Pass empty string to disable, or 'auto' to re-enable auto-detection.")
+		},
+		{ destructiveHint: true },
+		async ({ tag }) => {
+			const trimmed = (tag || "").trim();
+			const previousTag = worktreeTag;
+			if (trimmed === "auto") {
+				tagIsManuallySet = false;
+				worktreeTag = computeAutoTag();
+			} else {
+				tagIsManuallySet = true;
+				worktreeTag = trimmed;
+			}
+			if (renamedSimulators.size === 0) {
+				return JSON.stringify({
+					tag: worktreeTag,
+					previousTag,
+					manual: tagIsManuallySet,
+					note: "Tag set. No simulators have been tagged yet — they'll pick up this prefix on the next interaction.",
+				});
+			}
+			const result = retagAllSimulators();
+			return JSON.stringify({ tag: worktreeTag, previousTag, manual: tagIsManuallySet, ...result });
+		}
+	);
 
 	if (process.env.MOBILEFLEET_ENABLE === "1") {
 		tool(
